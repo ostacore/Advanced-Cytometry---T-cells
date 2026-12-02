@@ -280,14 +280,13 @@ downsampled_data$tSNE_1 <- tsne_result$Y[, 1]
 downsampled_data$tSNE_2 <- tsne_result$Y[, 2]
 ```
 
-## t-SNE visualization
+## Metadata visualization
 
 ### Cohort landscape
 
 ```{r}
 set.seed(123)
-p_all <- ggplot(downsampled_data[sample(nrow(downsampled_data)), ],
-                aes(x = tSNE_1, y = tSNE_2, color = phase)) +
+p_all <- ggplot(downsampled_data, aes(x = tSNE_1, y = tSNE_2, color = phase)) +
   geom_point(size = 0.3, alpha = 0.4) +
   guides(color = guide_legend(override.aes = list(size = 3, alpha = 1))) +
   labs(title = "Global CD4+ T-Cell Landscape by Vaccination Phase") +
@@ -296,10 +295,16 @@ p_all <- ggplot(downsampled_data[sample(nrow(downsampled_data)), ],
 p_all
 ```
 
+-   Baseline seems centered on t-SNE_1, evolving on t-SNE_2 from -18 to 20
+
+-   Prime : more in the right hemisphere
+
+-   Boost : shift towards left hemisphere
+
 ### Batch/individual effect across macaques
 
 ```{r}
-p_all <- ggplot(downsampled_data[sample(nrow(downsampled_data)), ],
+p_all_animal <- ggplot(downsampled_data[sample(nrow(downsampled_data)), ],
                 aes(x = tSNE_1, y = tSNE_2, color = animal_id)) +
   geom_point(size = 0.3, alpha = 0.4) +
   guides(color = guide_legend(override.aes = list(size = 3, alpha = 1))) +
@@ -313,9 +318,28 @@ p_animal <- ggplot(downsampled_data, aes(x = tSNE_1, y = tSNE_2, color = animal_
   labs(title = "t-SNE Distribution Across Individual Macaques") +
   theme_bw()
 
-p_all
+p_animal_dens <- ggplot(downsampled_data, aes(x = tSNE_1, y = tSNE_2)) +
+  geom_point(size = 0.1, alpha = 0.08, color = "grey45") +
+  stat_density_2d(
+    aes(fill = after_stat(nlevel)),
+    geom = "polygon",
+    contour_var = "ndensity",
+    bins = 12,
+    alpha = 0.85
+  ) +
+  scale_fill_viridis_c(option = "turbo") +
+  facet_wrap(~ animal_id, nrow = 1) +
+  labs(title = "Density Distribution Across Individual Macaques", fill = "Rel. density") +
+  theme_bw()
+
+p_all_animal
 p_animal
+p_animal_dens
 ```
+
+-   Animals occupy globally the same t-SNE space, no strong individual effect
+
+-   Still, some variability in density
 
 ### Over time
 
@@ -327,5 +351,104 @@ p_time <- ggplot(downsampled_data, aes(x = tSNE_1, y = tSNE_2, color = phase)) +
   labs(title = "Longitudinal Kinetics Across Baseline, Prime, and Boost") +
   theme_bw()
 
+p_time_dens <- ggplot(downsampled_data, aes(x = tSNE_1, y = tSNE_2)) +
+  geom_point(size = 0.1, alpha = 0.08, color = "grey45") +
+  stat_density_2d(
+    aes(fill = after_stat(nlevel)),
+    geom = "polygon",
+    contour_var = "ndensity",
+    bins = 12,
+    alpha = 0.85
+  ) +
+  scale_fill_viridis_c(option = "turbo") +
+  facet_wrap(~ timepoint, nrow = 2) +
+  labs(title = "Longitudinal Density Kinetics Across Timepoints", fill = "Rel. density") +
+  theme_bw()
+
 p_time
+p_time_dens
+```
+
+-   **Baseline (`BPD19`):** Density is confined to a narrow central-left vertical band (`tSNE_1` $\approx -10$ to $0$).
+
+-   **Prime (`PPD03`** $\rightarrow$ `PPD57`): Density shifts toward the right side by `PPD08` (`tSNE_1` $> 10$), then spreads broadly across the central-right space through `PPD57` without returning to the baseline pattern.
+
+-   **Boost (`PBD03`** $\rightarrow$ `PBD28`): After broad distribution at `PBD03`, density progressively shifts leftward (`PBD08`–`PBD14`) and appears to consolidate almost entirely into a single far-left island by `PBD28` (`tSNE_1` $\approx -22$).
+
+## Marker visualization
+
+### Scaled expression
+
+```{r}
+# Plot function for markers visualisation
+plot_tsne_markers <- function(df, markers, title, ncol = 5) {
+  markers <- intersect(markers, colnames(df))
+  long_df <- do.call(rbind, lapply(markers, function(m) {
+    vals <- df[[m]]
+    q <- quantile(vals, probs = c(0.01, 0.99), na.rm = TRUE)
+    
+    # Normalize each marker to [0,1] and plot brightest cells on top
+    scaled <- pmin(pmax((vals - q[1]) / (q[2] - q[1]), 0), 1)
+    ord <- order(scaled)
+    data.frame(tSNE_1 = df$tSNE_1[ord], tSNE_2 = df$tSNE_2[ord], marker = m, expr = scaled[ord])
+  }))
+  long_df$marker <- factor(long_df$marker, levels = markers)
+
+  ggplot(long_df, aes(x = tSNE_1, y = tSNE_2, color = expr)) +
+    geom_point(size = 0.2, alpha = 0.6) +
+    scale_color_viridis_c(option = "inferno") +
+    facet_wrap(~ marker, ncol = ncol) +
+    labs(title = title, color = "Scaled\nexpr.") +
+    theme_bw()
+}
+
+# Plot thematic marker panels
+memory_markers <- c("CD3", "CD4", "CD45RA", "CD197", "CD28", "CD95", "CD27", "CD62L", "CD127", "FoxP3")
+func_markers <- c("Ki67", "HLADR", "CD69", "CD154", "CD278", "CD279", "CD185", "CD195",
+                  "GranzymeB", "Perforin", "CD107a", "Bcl2", "IFNg", "TNFa", "IL2", "IL4", "IL10", "IL17", "MIP1b")
+
+plot_tsne_markers(downsampled_data, memory_markers, "Lineage, Memory & Treg Markers", ncol = 5)
+plot_tsne_markers(downsampled_data, func_markers, "Activation, Trafficking & Functional Markers", ncol = 5)
+```
+
+-   CD95 :
+
+-   FoxP3 :
+
+-   HLADR :
+
+-   CD195 :
+
+-   GranzymeB :
+
+-   TNFa, IL4, IL10 :
+
+### Over-time expression (to be checked and modified)
+
+```{r}
+# Plot per-animal and cohort median expression trajectories across timepoints
+plot_marker_kinetics <- function(df, markers, title, ncol = 5) {
+  markers <- intersect(markers, colnames(df))
+  long_df <- do.call(rbind, lapply(markers, function(m) {
+    agg <- aggregate(df[[m]], by = list(timepoint = df$timepoint, animal_id = df$animal_id), FUN = median)
+    colnames(agg)[3] <- "expr"
+    agg$marker <- m
+    agg
+  }))
+  long_df$marker <- factor(long_df$marker, levels = markers)
+  long_df$tp_num <- as.numeric(long_df$timepoint)
+
+  ggplot(long_df, aes(x = timepoint, y = expr, group = animal_id, color = tp_num)) +
+    geom_line(alpha = 0.45, linewidth = 0.5) +
+    geom_point(size = 1.2, alpha = 0.7) +
+    stat_summary(aes(group = 1), fun = median, geom = "line", color = "black", linewidth = 0.9) +
+    scale_color_viridis_c(option = "plasma", breaks = 1:9, labels = levels(df$timepoint)) +
+    facet_wrap(~ marker, scales = "free_y", ncol = ncol) +
+    labs(title = title, x = NULL, y = "Median arcsinh expr.", color = "Timepoint") +
+    theme_bw() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7))
+}
+
+plot_marker_kinetics(downsampled_data, memory_markers, "Memory & Lineage Kinetics Across Timepoints")
+plot_marker_kinetics(downsampled_data, func_markers, "Activation & Functional Kinetics Across Timepoints")
 ```
