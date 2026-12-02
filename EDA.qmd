@@ -233,8 +233,99 @@ idx_list <- lapply(split(seq_len(nrow(data_clean)), data_clean$sample), function
 # Create balanced anlysis downsampled data frame
 downsampled_data <- data_clean[unlist(idx_list), ]
 
+# Avoid alphabetical sorting of timepoint
+timepoint_order <- c("BPD19", "PPD03", "PPD08", "PPD14", "PPD57",
+                     "PBD03", "PBD08", "PBD14", "PBD28")
+
+downsampled_data$timepoint <- factor(downsampled_data$timepoint, levels = timepoint_order)
+
+# Add phase column
+downsampled_data$phase <- factor(
+  sub("[0-9]+$", "", downsampled_data$timepoint),
+  levels = c("BPD", "PPD", "PBD"),
+  labels = c("Baseline", "Prime", "Boost")
+)
+
+# Reset row indices
+rownames(downsampled_data) <- NULL
+
 # Check dimensions, head and cell counts for each timepoint/animal
 dim(downsampled_data)
 head(downsampled_data)
 table(downsampled_data$timepoint, downsampled_data$animal_id)
+```
+
+# Perform t-SNE Dimensionality Reduction
+
+```{r}
+library(Rtsne)
+
+# Exclude metadata and CD8 columns from analysis
+exclude_cols <- c("sample", "timepoint", "animal_id", "phase", "CD8")
+tsne_input <- downsampled_data[, !(colnames(downsampled_data) %in% exclude_cols)]
+
+set.seed(123)
+
+# t-SNE Run, adapt parameter if needed
+tsne_result <- Rtsne(
+  tsne_input,
+  dims = 2,
+  perplexity = 30,
+  check_duplicates = FALSE,
+  num_threads = 4
+)
+
+# Store t-SNE coordinates for visualisation
+downsampled_data$tSNE_1 <- tsne_result$Y[, 1]
+downsampled_data$tSNE_2 <- tsne_result$Y[, 2]
+```
+
+## t-SNE visualization
+
+### Cohort landscape
+
+```{r}
+set.seed(123)
+p_all <- ggplot(downsampled_data[sample(nrow(downsampled_data)), ],
+                aes(x = tSNE_1, y = tSNE_2, color = phase)) +
+  geom_point(size = 0.3, alpha = 0.4) +
+  guides(color = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Global CD4+ T-Cell Landscape by Vaccination Phase") +
+  theme_bw()
+
+p_all
+```
+
+### Batch/individual effect across macaques
+
+```{r}
+p_all <- ggplot(downsampled_data[sample(nrow(downsampled_data)), ],
+                aes(x = tSNE_1, y = tSNE_2, color = animal_id)) +
+  geom_point(size = 0.3, alpha = 0.4) +
+  guides(color = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Global CD4+ T-Cell Landscape by Animal id") +
+  theme_bw()
+
+p_animal <- ggplot(downsampled_data, aes(x = tSNE_1, y = tSNE_2, color = animal_id)) +
+  geom_point(size = 0.3, alpha = 0.4) +
+  facet_wrap(~ animal_id, nrow = 1) +
+  guides(color = "none") +
+  labs(title = "t-SNE Distribution Across Individual Macaques") +
+  theme_bw()
+
+p_all
+p_animal
+```
+
+### Over time
+
+```{r}
+p_time <- ggplot(downsampled_data, aes(x = tSNE_1, y = tSNE_2, color = phase)) +
+  geom_point(size = 0.3, alpha = 0.4) +
+  facet_wrap(~ timepoint, nrow = 2) +
+  guides(color = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Longitudinal Kinetics Across Baseline, Prime, and Boost") +
+  theme_bw()
+
+p_time
 ```
