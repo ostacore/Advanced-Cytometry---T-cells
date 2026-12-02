@@ -78,6 +78,7 @@ colnames(flow_set)
 markernames(flow_set)
 # 35 markers
 
+# Check quantiles for fcs 1 (Baseline)
 round(apply(exprs(flow_set[[1]]), 2, quantile, probs = c(0, 0.05, 0.5, 0.95, 1)), 2)
 ```
 
@@ -102,3 +103,138 @@ round(apply(exprs(flow_set[[1]]), 2, quantile, probs = c(0, 0.05, 0.5, 0.95, 1))
 -   **Core functional markers (17, on .ppt slide):** Activation (`CD69`, `CD154`, `HLADR`, `CD278`), cytokines (`IL2`, `IL4`, `IL10`, `MIP1b`, `IL17`, `TNFa`, `IFNg`), costimulation (`CD27`, `CD28`), cytotoxicity (`GranzymeB`, `Perforin`), and survival/proliferation (`Bcl2`, `Ki67`).
 
 -   **10 additional markers present in the `.fcs` files:** Memory/differentiation (`CD45RA`, `CD62L`, `CD197` \[CCR7\], `CD95`), regulatory T cells (`FoxP3`, `CD127`), follicular helper/chemokine homing (`CD185` \[CXCR5\], `CD195` \[CCR5\]), exhaustion (`CD279` \[PD-1\]), and degranulation (`CD107a`).
+
+# Arcsinh Transformation
+
+```{r}
+# Isolate technical channels from biological markers
+tech_channels <- c("Time", "Cell_length", "(Rh103)Di", "(Ce140)Di", "(Ir191)Di", "(Ir193)Di")
+bio_channels  <- setdiff(colnames(flow_set), tech_channels)
+
+# Create arcsinh transformation object
+transformation <- arcsinhTransform()
+
+# Create transformation list mapping markers to their transformation
+transform_list <- transformList(from = bio_channels, tfun = transformation)
+
+# Apply transformation to flowSet data
+transformed_flowset <- transform_list %on% flow_set
+```
+
+# Store Data in Data Frame
+
+```{r}
+# Create empty list with 45 pre-allocated slots 
+data_list <- vector("list", length(transformed_flowset))
+
+for (i in 1:length(transformed_flowset)) {
+  # Extract file name for sample i
+  sample_name <- basename(fcs_files)[i] 
+  
+  # Remove extension ".fcs" from sample name
+  sample_name <- gsub("\\.fcs$", "", sample_name) 
+  
+  # Extract data from flowSet for current sample (i)
+  sample_data <- data.frame(exprs(transformed_flowset[[i]]))
+  
+  # Add sample name to data frame
+  sample_data$sample <- sample_name
+  
+  # Add sample data frame to list
+  data_list[[i]] <- sample_data
+}
+
+# Combine data frames in list
+data <- do.call(rbind, data_list)
+
+# Delete data list
+rm(data_list)
+
+# Retrieve 35 marker names
+markers <- markernames(transformed_flowset)
+
+# Assemble 37 column names : "Time" + 35 marker names + "sample"
+colnames(data) <- make.unique(c("Time", markers, "sample")) # make.unique used because two isotopes were mapped to "Cells"
+
+# Dimensions of the assembled data frame
+dim(data)
+
+# Verify columns names
+colnames(data)
+```
+
+# Quality check across all data
+
+## Technical columns
+
+```{r}
+# Isolate technical columns
+tech_cols <- c("Cell_length", "Dead", "Beads", "Cells", "Cells.1")
+
+# Applies, for each technical column, quantile function for 5 distribution cutoffs across all 2.14 million cells
+round(apply(data[, tech_cols], 2, quantile, probs = c(0, 0.01, 0.5, 0.75, 0.99, 1)), 2)
+
+# Check for correlation of DNA intercalator columns (1 and 2)
+cor(data$Cells, data$Cells.1)
+```
+
+Data is pre-cleaned. Need to justify data quality for technical channels ?
+
+## Check for CD4+ T-cell identity
+
+```{r}
+# Isolate columns of interest
+lineage_cols <- c("CD3", "CD4", "CD8")
+
+# Check quantiles
+round(apply(data[, lineage_cols], 2, quantile, probs = c(0, 0.01, 0.5, 0.99, 1)), 2)
+
+# Set seed for "random" sampling
+set.seed(123)
+
+# Down samples to 30k cells for visualisation
+sub_idx <- sample(nrow(data), 30000)
+
+
+ggplot(data[sub_idx, ], aes(x = CD4, y = CD8)) +
+  geom_bin2d(bins = 80) +
+  xlim(0, 7.8) +
+  ylim(-1, 7.8) +
+  labs(title = "CD4+ T-Cell Lineage Purity (30k Subsampled Cells)",
+       x = "CD4 (arcsinh)", y = "CD8 (arcsinh)") +
+  theme_bw()
+```
+
+-   CD3+CD4+ expression : 100% of the 2,135,394 cells sit above background for both `CD3` ($\min = 1.45$, $\text{median} = 3.63$) and `CD4` ($\min = 2.43$, $\text{median} = 4.67$), confirming homogeneous T-cell identity across the entire cohort.
+-   CD8- exclusion : `CD8` stays pinned at baseline zero-noise ($\text{median} = 1.02$, or $\approx 0.2$ raw counts on the $\text{asinh}(1 + x)$ scale) with a hard ceiling at `3.04`, ruling out $\text{CD8}^+$ or $\text{CD4}^+\text{CD8}^+$ double-positive T-cell contamination.
+
+# Data cleaning and down-sampling
+
+```{r}
+# Drop 6 technical columns from data
+data_clean <- data[, !(colnames(data) %in% c("Time", tech_cols))]
+
+# Split sample name for timepoint and animal id columns creation
+sample_parts <- do.call(rbind, strsplit(data_clean$sample, "_"))
+data_clean$timepoint <- sample_parts[, 1]
+data_clean$animal_id <- sample_parts[, 2]
+
+
+set.seed(123)
+
+# Choice of 1000 cells per sample : 45k cells total
+n_per_sample <- 1000
+
+# Partition row indices into 45 separate lists, run sampling function on each file
+idx_list <- lapply(split(seq_len(nrow(data_clean)), data_clean$sample), function(idx) {
+  sample(idx, min(length(idx), n_per_sample))
+})
+
+# Create balanced anlysis downsampled data frame
+downsampled_data <- data_clean[unlist(idx_list), ]
+
+# Check dimensions, head and cell counts for each timepoint/animal
+dim(downsampled_data)
+head(downsampled_data)
+table(downsampled_data$timepoint, downsampled_data$animal_id)
+```
