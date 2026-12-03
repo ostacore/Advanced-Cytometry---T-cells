@@ -222,7 +222,7 @@ data_clean$animal_id <- sample_parts[, 2]
 
 set.seed(123)
 
-# Choice of 1000 cells per sample : 45k cells total
+# Choice of 1000 cells per sample
 n_per_sample <- 1000
 
 # Partition row indices into 45 separate lists, run sampling function on each file
@@ -255,7 +255,7 @@ head(downsampled_data)
 table(downsampled_data$timepoint, downsampled_data$animal_id)
 ```
 
-# Perform t-SNE Dimensionality Reduction
+# t-SNE Dimensionality Reduction
 
 ```{r}
 library(Rtsne)
@@ -271,8 +271,10 @@ tsne_result <- Rtsne(
   tsne_input,
   dims = 2,
   perplexity = 30,
+  pca = FALSE,
   check_duplicates = FALSE,
-  num_threads = 4
+  verbose = TRUE,
+  num_threads = 0
 )
 
 # Store t-SNE coordinates for visualisation
@@ -406,6 +408,7 @@ plot_tsne_markers <- function(df, markers, title, ncol = 5) {
 memory_markers <- c("CD3", "CD4", "CD45RA", "CD197", "CD28", "CD95", "CD27", "CD62L", "CD127", "FoxP3")
 func_markers <- c("Ki67", "HLADR", "CD69", "CD154", "CD278", "CD279", "CD185", "CD195",
                   "GranzymeB", "Perforin", "CD107a", "Bcl2", "IFNg", "TNFa", "IL2", "IL4", "IL10", "IL17", "MIP1b")
+all_markers <- c(memory_markers, func_markers)
 
 plot_tsne_markers(downsampled_data, memory_markers, "Lineage, Memory & Treg Markers", ncol = 5)
 plot_tsne_markers(downsampled_data, func_markers, "Activation, Trafficking & Functional Markers", ncol = 5)
@@ -451,4 +454,602 @@ plot_marker_kinetics <- function(df, markers, title, ncol = 5) {
 
 plot_marker_kinetics(downsampled_data, memory_markers, "Memory & Lineage Kinetics Across Timepoints")
 plot_marker_kinetics(downsampled_data, func_markers, "Activation & Functional Kinetics Across Timepoints")
+```
+
+## Clustering : K-means in t-SNE Space
+
+```{r}
+set.seed(123)
+# Cluster 2D t-SNE coordinates into spatial neighborhoods
+kmeans_result <- kmeans(downsampled_data[, c("tSNE_1", "tSNE_2")], centers = 6)
+downsampled_data$cluster <- as.character(kmeans_result$cluster)
+
+library(ggplot2)
+
+ggplot(downsampled_data, aes(x = tSNE_1, y = tSNE_2, color = cluster)) +
+  geom_point(size = 0.2) +
+  xlab("tSNE-1") +
+  ylab("tSNE-2") +
+  theme_bw() +
+  theme(
+    aspect.ratio = 1,
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+### Clustering analysis
+
+```{r}
+# Compute cluster proportions (%) per sample (animal_id x timepoint)
+prop_df <- as.data.frame(prop.table(table(downsampled_data$animal_id,
+                                          downsampled_data$timepoint,
+                                          downsampled_data$cluster), margin = c(1, 2)))
+colnames(prop_df) <- c("animal_id", "timepoint", "cluster", "prop")
+prop_df$cluster <- factor(prop_df$cluster, levels = as.character(seq_len(max(as.numeric(downsampled_data$cluster)))))
+prop_df$timepoint <- factor(prop_df$timepoint, levels = levels(downsampled_data$timepoint))
+
+# Mean cluster proportion (%) across the 5 macaques per timepoint
+mean_prop <- aggregate(prop * 100 ~ cluster + timepoint, data = prop_df, FUN = mean)
+colnames(mean_prop)[3] <- "pct"
+
+ggplot(mean_prop, aes(x = timepoint, y = cluster, fill = pct)) +
+  geom_tile(color = "white") +
+  scale_fill_viridis_c(option = "magma") +
+  labs(title = "Mean Cluster Abundance (% of CD4+ T Cells) Across Timepoints",
+       x = NULL, y = "k-means cluster", fill = "Mean %") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8))
+```
+
+```{r}
+# Keep only rows with a valid cluster assignment
+df_clean <- downsampled_data[!is.na(downsampled_data$cluster), , drop = FALSE]
+cluster_lvls <- as.character(sort(unique(as.numeric(as.character(df_clean$cluster)))))
+df_clean$cluster <- factor(as.character(df_clean$cluster), levels = cluster_lvls)
+
+# Compute median marker expression per cluster
+cluster_med <- aggregate(
+  df_clean[, all_markers, drop = FALSE],
+  by = list(cluster = df_clean$cluster),
+  FUN = median,
+  na.rm = TRUE
+)
+
+mat <- as.matrix(cluster_med[, -1, drop = FALSE])
+rownames(mat) <- as.character(cluster_med$cluster)
+
+# Scale each marker across clusters to [0, 1]
+mat_scaled <- apply(mat, 2, function(col) {
+  rng <- max(col, na.rm = TRUE) - min(col, na.rm = TRUE)
+  if (is.na(rng) || rng == 0) rep(0, length(col)) else (col - min(col, na.rm = TRUE)) / rng
+})
+if (is.null(dim(mat_scaled))) {
+  mat_scaled <- matrix(mat_scaled, nrow = nrow(mat), dimnames = list(rownames(mat), colnames(mat)))
+}
+
+hm_df <- do.call(rbind, lapply(colnames(mat_scaled), function(m) {
+  data.frame(
+    cluster = factor(rownames(mat_scaled), levels = cluster_lvls),
+    marker = factor(m, levels = all_markers),
+    scaled_med = mat_scaled[, m]
+  )
+}))
+
+ggplot(hm_df, aes(x = marker, y = cluster, fill = scaled_med)) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  scale_fill_viridis_c(option = "inferno") +
+  labs(
+    title = "Median Marker Expression Across k-means Clusters",
+    subtitle = "Scaled [0, 1] per marker across clusters",
+    x = NULL,
+    y = "Cluster",
+    fill = "Scaled\nmedian"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+    panel.grid = element_blank()
+  )
+```
+
+# FlowSOM clustering
+
+**FlowSOM** (*Flow Self-Organizing Map*) is a two-stage unsupervised clustering algorithm designed for cytometry data that groups cells directly in the multidimensional marker space rather than on 2D dimensionality-reduction coordinates:
+
+1.  **SOM training (micro-clustering):** A rectangular grid of nodes (here $10 \times 10 = 100$ nodes) is initialized in the 29-marker `arcsinh` space. Cells are assigned to their closest node by Euclidean distance, and node weight vectors are iteratively updated along with their topological neighbors. This compresses tens of thousands of cells into local phenotypic prototypes while preserving rare or subtle states.
+
+2.  **Hierarchical metaclustering:** The SOM node weight vectors are grouped via hierarchical consensus/agglomerative clustering into $k$ metaclusters (`nClus`), and each cell inherits its node's metacluster label. These labels can then be projected onto precomputed t-SNE coordinates for visualization without letting the 2D projection dictate the clustering.
+
+```{r}
+library(FlowSOM)
+library(ggplot2)
+
+set.seed(123)
+fsom <- FlowSOM(
+  input = as.matrix(downsampled_data[, all_markers, drop = FALSE]),
+  transform = FALSE,
+  scale = FALSE,
+  xdim = 10,
+  ydim = 10,
+  nClus = 8,
+  seed = 123
+)
+
+meta_clus <- GetMetaclusters(fsom)
+downsampled_data$fsom_cluster <- factor(
+  meta_clus,
+  levels = as.character(sort(unique(meta_clus)))
+)
+
+ggplot(downsampled_data, aes(x = tSNE_1, y = tSNE_2, color = fsom_cluster)) +
+  geom_point(size = 0.2) +
+  guides(color = guide_legend(ncol = 2, override.aes = list(size = 3))) +
+  xlab("tSNE-1") +
+  ylab("tSNE-2") +
+  theme_bw() +
+  theme(
+    aspect.ratio = 1,
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## Clustering overview
+
+```{r}
+library(ggplot2)
+
+df_bar <- downsampled_data[!is.na(downsampled_data$fsom_cluster), , drop = FALSE]
+df_bar$fsom_cluster <- factor(
+  as.character(df_bar$fsom_cluster),
+  levels = as.character(sort(unique(as.numeric(as.character(df_bar$fsom_cluster)))))
+)
+df_bar$timepoint <- factor(df_bar$timepoint, levels = timepoint_order)
+
+ggplot(df_bar, aes(x = timepoint, fill = fsom_cluster)) +
+  geom_bar(position = "fill", color = "white", linewidth = 0.25) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "FlowSOM Cluster Distribution Across Timepoints",
+    subtitle = "Relative share of cells per cluster at each timepoint",
+    x = NULL,
+    y = "Share of cells (%)",
+    fill = "FlowSOM\ncluster"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## Clustering analysis
+
+### Timepoints against clusters
+
+```{r}
+# Compute FlowSOM cluster proportions (%) per sample (animal_id x timepoint)
+fsom_prop_df <- as.data.frame(prop.table(
+  table(downsampled_data$animal_id, downsampled_data$timepoint, downsampled_data$fsom_cluster),
+  margin = c(1, 2)
+))
+colnames(fsom_prop_df) <- c("animal_id", "timepoint", "fsom_cluster", "prop")
+
+fsom_prop_df$fsom_cluster <- factor(
+  fsom_prop_df$fsom_cluster,
+  levels = levels(downsampled_data$fsom_cluster)
+)
+fsom_prop_df$timepoint <- factor(
+  fsom_prop_df$timepoint,
+  levels = levels(downsampled_data$timepoint)
+)
+
+# Average across the 5 macaques per timepoint
+fsom_mean_prop <- aggregate(prop * 100 ~ fsom_cluster + timepoint, data = fsom_prop_df, FUN = mean)
+colnames(fsom_mean_prop)[3] <- "pct"
+
+ggplot(fsom_mean_prop, aes(x = timepoint, y = fsom_cluster, fill = pct)) +
+  geom_tile(color = "grey85", linewidth = 0.3) +
+  scale_fill_gradientn(
+    colours = c("#F7FBFF", "#9ECAE1", "#2171B5", "#08306B"),
+    limits = c(0, 100),
+    name = "Mean %"
+  ) +
+  labs(
+    title = "Mean FlowSOM Cluster Abundance (% of CD4+ T Cells)",
+    x = NULL,
+    y = "FlowSOM cluster"
+  ) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8))
+```
+
+```{r}
+base_pct <- fsom_mean_prop$pct[match(fsom_mean_prop$fsom_cluster, fsom_mean_prop$fsom_cluster) &
+                                fsom_mean_prop$timepoint == "BPD19"]
+bpd19_map <- setNames(
+  fsom_mean_prop$pct[fsom_mean_prop$timepoint == "BPD19"],
+  fsom_mean_prop$fsom_cluster[fsom_mean_prop$timepoint == "BPD19"]
+)
+fsom_mean_prop$delta_pct <- fsom_mean_prop$pct - bpd19_map[as.character(fsom_mean_prop$fsom_cluster)]
+
+ggplot(fsom_mean_prop, aes(x = timepoint, y = fsom_cluster, fill = delta_pct)) +
+  geom_tile(color = "grey85", linewidth = 0.3) +
+  scale_fill_gradient2(
+    low = "#2166AC", mid = "#F7F7F7", high = "#B2182B",
+    midpoint = 0, name = "Δ vs. BPD19\n(pct pts)"
+  ) +
+  labs(
+    title = "Absolute Abundance Shift vs. Baseline (BPD19)",
+    x = NULL,
+    y = "FlowSOM cluster"
+  ) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8))
+```
+
+### Marker against clusters
+
+```{r}
+# Compute median arcsinh expression per FlowSOM cluster
+fsom_med <- aggregate(
+  downsampled_data[, all_markers, drop = FALSE],
+  by = list(fsom_cluster = downsampled_data$fsom_cluster),
+  FUN = median,
+  na.rm = TRUE
+)
+
+mat_fsom <- as.matrix(fsom_med[, -1, drop = FALSE])
+rownames(mat_fsom) <- as.character(fsom_med$fsom_cluster)
+
+fsom_hm_df <- do.call(rbind, lapply(colnames(mat_fsom), function(m) {
+  data.frame(
+    fsom_cluster = factor(rownames(mat_fsom), levels = levels(downsampled_data$fsom_cluster)),
+    marker = factor(m, levels = all_markers),
+    med_expr = mat_fsom[, m]
+  )
+}))
+
+ggplot(fsom_hm_df, aes(x = marker, y = fsom_cluster, fill = med_expr)) +
+  geom_tile(color = "grey85", linewidth = 0.3) +
+  scale_fill_gradientn(
+    colours = c("#F7FBFF", "#9ECAE1", "#2171B5", "#08306B"),
+    name = "Median\narcsinh"
+  ) +
+  labs(
+    title = "Median Marker Expression Across FlowSOM Clusters",
+    subtitle = "Unscaled arcsinh medians (light = low/background, dark = higher)",
+    x = NULL,
+    y = "FlowSOM cluster"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+    panel.grid = element_blank()
+  )
+```
+
+### Markers against markers by animal
+
+```{r}
+library(ggplot2)
+
+# Proportions (%) par animal_id x timepoint x fsom_cluster
+animal_prop_df <- as.data.frame(prop.table(
+  table(
+    downsampled_data$animal_id,
+    downsampled_data$timepoint,
+    downsampled_data$fsom_cluster
+  ),
+  margin = c(1, 2)
+))
+colnames(animal_prop_df) <- c("animal_id", "timepoint", "fsom_cluster", "prop")
+
+animal_prop_df$pct <- animal_prop_df$prop * 100
+animal_prop_df$fsom_cluster <- factor(
+  animal_prop_df$fsom_cluster,
+  levels = levels(downsampled_data$fsom_cluster)
+)
+animal_prop_df$timepoint <- factor(
+  animal_prop_df$timepoint,
+  levels = levels(downsampled_data$timepoint)
+)
+
+ggplot(animal_prop_df, aes(x = timepoint, y = fsom_cluster, fill = pct)) +
+  geom_tile(color = "grey85", linewidth = 0.25) +
+  facet_wrap(~ animal_id, ncol = 3) +
+  scale_fill_gradientn(
+    colours = c("#F7FBFF", "#9ECAE1", "#2171B5", "#08306B"),
+    limits = c(0, 100),
+    name = "% CD4+"
+  ) +
+  labs(
+    title = "FlowSOM Cluster Abundance (% of CD4+ T Cells) by Macaque",
+    x = NULL,
+    y = "FlowSOM cluster"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 6.5),
+    axis.text.y = element_text(size = 7),
+    strip.text = element_text(size = 8.5),
+    panel.grid = element_blank()
+  )
+```
+
+# PBD 28 cluster analysis
+
+## t-SNE viz of PBD28-Cluster
+
+```{r}
+library(ggplot2)
+
+downsampled_data$is_c7 <- ifelse(
+  as.character(downsampled_data$fsom_cluster) == "7",
+  "Cluster 7",
+  "Other clusters"
+)
+
+ggplot() +
+  geom_point(
+    data = downsampled_data[downsampled_data$is_c7 == "Other clusters", , drop = FALSE],
+    aes(x = tSNE_1, y = tSNE_2),
+    color = "#D9D9D9",
+    size = 0.25,
+    alpha = 0.6
+  ) +
+  geom_point(
+    data = downsampled_data[downsampled_data$is_c7 == "Cluster 7", , drop = FALSE],
+    aes(x = tSNE_1, y = tSNE_2),
+    color = "#08306B",
+    size = 0.45,
+    alpha = 0.85
+  ) +
+  xlab("tSNE-1") +
+  ylab("tSNE-2") +
+  labs(title = "Full t-SNE Projection Highlighting FlowSOM Cluster 7") +
+  theme_bw() +
+  theme(
+    aspect.ratio = 1,
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## PBD28-Cluster (7) across time points and animal_ids
+
+```{r}
+c7_cells <- downsampled_data[as.character(downsampled_data$fsom_cluster) == "7", , drop = FALSE]
+
+# Total cells in Cluster 7
+nrow(c7_cells)
+
+# Cell counts per timepoint (across all 5 macaques)
+table(factor(c7_cells$timepoint, levels = levels(downsampled_data$timepoint)))
+
+# Cell counts per macaque (across all timepoints)
+table(c7_cells$animal_id)
+
+# Percentage of each sample's cells assigned to Cluster 7 (animal_id x timepoint)
+sample_tot <- table(downsampled_data$animal_id, downsampled_data$timepoint)
+c7_tot <- table(c7_cells$animal_id, c7_cells$timepoint)
+round((c7_tot / sample_tot) * 100, 1)
+```
+
+## Single cell arcsinh distributions within PBD28-Cluster (7)
+
+```{r}
+library(ggplot2)
+
+c7_markers <- c("CD95", "GranzymeB", "Bcl2", "CD28", "HLADR", "IL10", "IL4", "TNFa")
+
+c7_cells <- downsampled_data[as.character(downsampled_data$fsom_cluster) == "7", , drop = FALSE]
+
+c7_long <- do.call(rbind, lapply(c7_markers, function(m) {
+  data.frame(
+    marker = m,
+    expr = c7_cells[[m]]
+  )
+}))
+c7_long$marker <- factor(c7_long$marker, levels = c7_markers)
+
+ggplot(c7_long, aes(x = expr)) +
+  geom_density(fill = "#9ECAE1", color = "#08306B", linewidth = 0.6, alpha = 0.75) +
+  facet_wrap(~ marker, scales = "free_y", ncol = 2) +
+  labs(
+    title = "Single-Cell arcsinh Distributions Inside FlowSOM Cluster 7",
+    subtitle = "All 3,671 cells assigned to Cluster 7",
+    x = "arcsinh expression",
+    y = "Density"
+  ) +
+  theme_bw() +
+  theme(
+    strip.text = element_text(size = 8.5),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## Bivariate co-expression check within cluster
+
+Looking at co-expressions, mostly for markers with two peaks/shoulders to look for heterogeneity inside cluster.
+
+Pairing justification :
+
+-   **`CD95` vs. `GranzymeB`:** Those are the two strongest surface/cytotoxic-associated shifts in Cluster 7 (`CD95` had the largest surface jump vs. Cluster 2 plus a small `~0.5–1.0` left bump in the density plot, and `GranzymeB` had the highest overall intensity in Cluster 7). Plotting them together tests whether the small `CD95`-low tail represents cells that also lack `GranzymeB` or still express it.
+
+-   **`IL10` vs. `IL4`:** Both are soluble cytokines that rose sharply together in Cluster 7 (`IL10` was the #1 shift vs. Cluster 2 and `IL4` was #3). Pairing them checks whether single cells inside Cluster 7 genuinely co-produce both cytokines simultaneously or split into `IL10+` vs. `IL4+` subsets.
+
+-   **Best pairing for `TNFa` (`TNFa` vs. `HLADR` or `TNFa` vs. `IL10`):** `TNFa` had the widest left shoulder (`~0.5–1.2` vs. peak `~2.2`) among the top Cluster 7 markers. Pairing `TNFa` with **`HLADR`** (an activation marker sitting right next to `TNFa` in the top shifts vs. Cluster 2) tests whether `TNFa` production tracks with cellular activation state inside Cluster 7.
+
+```{r}
+library(ggplot2)
+
+c7_cells <- downsampled_data[as.character(downsampled_data$fsom_cluster) == "7", , drop = FALSE]
+
+p1 <- ggplot(c7_cells, aes(x = CD95, y = GranzymeB)) +
+  geom_point(color = "#9ECAE1", size = 0.6, alpha = 0.4) +
+  geom_density_2d(color = "#08306B", linewidth = 0.6) +
+  labs(title = "Cluster 7: CD95 vs. GranzymeB", x = "CD95 (arcsinh)", y = "GranzymeB (arcsinh)") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+p2 <- ggplot(c7_cells, aes(x = IL10, y = IL4)) +
+  geom_point(color = "#9ECAE1", size = 0.6, alpha = 0.4) +
+  geom_density_2d(color = "#08306B", linewidth = 0.6) +
+  labs(title = "Cluster 7: IL10 vs. IL4", x = "IL10 (arcsinh)", y = "IL4 (arcsinh)") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+p3 <- ggplot(c7_cells, aes(x = HLADR, y = TNFa)) +
+  geom_point(color = "#9ECAE1", size = 0.6, alpha = 0.4) +
+  geom_density_2d(color = "#08306B", linewidth = 0.6) +
+  labs(title = "Cluster 7: HLADR vs. TNFa", x = "HLADR (arcsinh)", y = "TNFa (arcsinh)") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+p1
+p2
+p3
+```
+
+**`CD95` vs. `GranzymeB`:** The main density peak sits right around `(CD95 ≈ 4.0, GranzymeB ≈ 4.2)`, confirming that the vast majority of Cluster 7 cells co-express high `CD95` and high `GranzymeB` simultaneously. The smaller secondary contour at `(CD95 ≈ 0.4, GranzymeB ≈ 4.2)` keeps the exact same high `GranzymeB` level—so those cells aren't a separate `GranzymeB-` subset, just a minor `CD95`-low fraction grouped into the same metacluster.
+
+## Differential state for PDB28-Cluster (7)
+
+### Cluster 7 vs cluster 2
+
+#### Marker expression shifts
+
+```{r}
+library(ggplot2)
+
+sub_27 <- downsampled_data[downsampled_data$fsom_cluster %in% c("2", "7"), , drop = FALSE]
+
+med_27 <- aggregate(
+  sub_27[, all_markers, drop = FALSE],
+  by = list(fsom_cluster = as.character(sub_27$fsom_cluster)),
+  FUN = median,
+  na.rm = TRUE
+)
+
+c2 <- as.numeric(med_27[med_27$fsom_cluster == "2", all_markers])
+c7 <- as.numeric(med_27[med_27$fsom_cluster == "7", all_markers])
+
+diff_df <- data.frame(
+  marker = all_markers,
+  Cluster_2 = c2,
+  Cluster_7 = c7,
+  delta = c7 - c2
+)
+
+diff_df <- diff_df[order(diff_df$delta), ]
+diff_df$marker <- factor(diff_df$marker, levels = diff_df$marker)
+
+long_27 <- rbind(
+  data.frame(marker = diff_df$marker, cluster = "Cluster 2 (Baseline–Early Boost)", med_expr = diff_df$Cluster_2),
+  data.frame(marker = diff_df$marker, cluster = "Cluster 7 (PBD28 Surge)", med_expr = diff_df$Cluster_7)
+)
+
+ggplot() +
+  geom_segment(
+    data = diff_df,
+    aes(x = Cluster_2, xend = Cluster_7, y = marker, yend = marker),
+    color = "grey70", linewidth = 0.7
+  ) +
+  geom_point(
+    data = long_27,
+    aes(x = med_expr, y = marker, color = cluster),
+    size = 2.6
+  ) +
+  scale_color_manual(
+    values = c(
+      "Cluster 2 (Baseline–Early Boost)" = "#6BAED6",
+      "Cluster 7 (PBD28 Surge)" = "#08306B"
+    ),
+    name = NULL
+  ) +
+  labs(
+    title = "Cluster 7 vs. Cluster 2: Median Marker Expression (arcsinh)",
+    subtitle = "Ordered by shift from Cluster 2 to Cluster 7 (Δ median arcsinh)",
+    x = "Median arcsinh expression",
+    y = NULL
+  ) +
+  theme_bw() +
+  theme(
+    legend.position = "top",
+    axis.text.y = element_text(size = 8),
+    panel.grid.minor = element_blank()
+  )
+```
+
+#### Statistical analysis
+
+Paired Student's t-test on the 5 paired animal medians uses the continuous magnitude and inter-animal variance of `v7 - v2`, so markers with consistent, large shifts across all 5 macaques separate cleanly in both `p_value` and `p_adj.`
+
+```{r}
+ds_res <- do.call(rbind, lapply(all_markers, function(m) {
+  per_animal <- aggregate(
+    sub_27[[m]],
+    by = list(animal_id = sub_27$animal_id, fsom_cluster = sub_27$fsom_cluster),
+    FUN = median,
+    na.rm = TRUE
+  )
+  colnames(per_animal)[3] <- "med_expr"
+
+  w <- reshape(per_animal, idvar = "animal_id", timevar = "fsom_cluster", direction = "wide")
+  v2 <- w[["med_expr.2"]]
+  v7 <- w[["med_expr.7"]]
+
+  tt <- t.test(v7, v2, paired = TRUE)
+  mean_diff <- mean(v7 - v2, na.rm = TRUE)
+
+  data.frame(
+    marker = m,
+    mean_c2 = mean(v2, na.rm = TRUE),
+    mean_c7 = mean(v7, na.rm = TRUE),
+    mean_delta = mean_diff,
+    p_value = tt$p.value
+  )
+}))
+
+ds_res$p_adj <- p.adjust(ds_res$p_value, method = "BH")
+ds_res <- ds_res[order(ds_res$p_adj, -abs(ds_res$mean_delta)), ]
+print(ds_res, row.names = FALSE, digits = 3)
+```
+
+#### Visualization
+
+```{r}
+library(ggplot2)
+
+plot_df <- ds_res
+plot_df$neg_log10_fdr <- -log10(pmax(plot_df$p_adj, 1e-10))
+plot_df$sig_status <- ifelse(plot_df$p_adj < 0.05, "FDR < 0.05", "FDR >= 0.05")
+plot_df <- plot_df[order(plot_df$mean_delta), ]
+plot_df$marker <- factor(plot_df$marker, levels = plot_df$marker)
+
+ggplot(plot_df, aes(x = mean_delta, y = marker)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey55", linewidth = 0.5) +
+  geom_segment(aes(x = 0, xend = mean_delta, y = marker, yend = marker), color = "grey75", linewidth = 0.6) +
+  geom_point(aes(fill = neg_log10_fdr, shape = sig_status), size = 3, color = "#08306B", stroke = 0.5) +
+  scale_fill_gradientn(
+    colours = c("#F7FBFF", "#9ECAE1", "#2171B5", "#08306B"),
+    name = "-log10(FDR)"
+  ) +
+  scale_shape_manual(
+    values = c("FDR < 0.05" = 21, "FDR >= 0.05" = 24),
+    name = "Paired t-test\n(n = 5 macaques)"
+  ) +
+  labs(
+    title = "Differential Marker Expression: Cluster 7 vs. Cluster 2",
+    subtitle = "Paired animal-level median shift (Δ arcsinh) and BH-adjusted significance",
+    x = "Mean paired difference (Cluster 7 − Cluster 2, arcsinh)",
+    y = NULL
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.y = element_text(size = 8),
+    panel.grid.minor = element_blank()
+  )
 ```
