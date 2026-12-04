@@ -1053,3 +1053,139 @@ ggplot(plot_df, aes(x = mean_delta, y = marker)) +
     panel.grid.minor = element_blank()
   )
 ```
+
+### Cluster 7 vs cluster 1 and cluster 7 vs cluster 5
+
+```{r}
+compare_c7_vs_ref <- function(df, markers, c7_clus = "7", ref_clus = "2") {
+  sub_df <- df[
+    as.character(df$fsom_cluster) %in% c(ref_clus, c7_clus),
+    c("animal_id", "fsom_cluster", markers),
+    drop = FALSE
+  ]
+  sub_df$fsom_cluster <- as.character(sub_df$fsom_cluster)
+
+  res <- do.call(rbind, lapply(markers, function(m) {
+    per_animal <- aggregate(
+      sub_df[[m]],
+      by = list(animal_id = sub_df$animal_id, fsom_cluster = sub_df$fsom_cluster),
+      FUN = median,
+      na.rm = TRUE
+    )
+    colnames(per_animal)[3] <- "med_expr"
+
+    w <- reshape(per_animal, idvar = "animal_id", timevar = "fsom_cluster", direction = "wide")
+    v_ref <- w[[paste0("med_expr.", ref_clus)]]
+    v_c7  <- w[[paste0("med_expr.", c7_clus)]]
+
+    tt <- t.test(v_c7, v_ref, paired = TRUE)
+    data.frame(
+      marker = m,
+      mean_ref = mean(v_ref, na.rm = TRUE),
+      mean_c7 = mean(v_c7, na.rm = TRUE),
+      mean_delta = mean(v_c7 - v_ref, na.rm = TRUE),
+      p_value = tt$p.value,
+      comparator = paste0("C", c7_clus, "_vs_C", ref_clus),
+      stringsAsFactors = FALSE
+    )
+  }))
+
+  res$p_adj <- p.adjust(res$p_value, method = "BH")
+  res[order(res$p_adj, -abs(res$mean_delta)), ]
+}
+
+```
+
+```{r}
+library(ggplot2)
+
+ds_7_vs_1 <- compare_c7_vs_ref(downsampled_data, all_markers, c7_clus = "7", ref_clus = "1")
+ds_7_vs_5 <- compare_c7_vs_ref(downsampled_data, all_markers, c7_clus = "7", ref_clus = "5")
+
+plot_ds_pair <- function(ds_df, title_txt, x_lab_txt) {
+  pdf <- ds_df
+  pdf$neg_log10_fdr <- -log10(pmax(pdf$p_adj, 1e-10))
+  pdf$sig_status <- ifelse(pdf$p_adj < 0.05, "FDR < 0.05", "FDR >= 0.05")
+  pdf <- pdf[order(pdf$mean_delta), ]
+  pdf$marker <- factor(pdf$marker, levels = pdf$marker)
+
+  ggplot(pdf, aes(x = mean_delta, y = marker)) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey55", linewidth = 0.5) +
+    geom_segment(aes(x = 0, xend = mean_delta, y = marker, yend = marker), color = "grey75", linewidth = 0.6) +
+    geom_point(aes(fill = neg_log10_fdr, shape = sig_status), size = 3, color = "#08306B", stroke = 0.5) +
+    scale_fill_gradientn(
+      colours = c("#F7FBFF", "#9ECAE1", "#2171B5", "#08306B"),
+      name = "-log10(FDR)"
+    ) +
+    scale_shape_manual(
+      values = c("FDR < 0.05" = 21, "FDR >= 0.05" = 24),
+      name = "Paired t-test\n(n = 5 macaques)"
+    ) +
+    labs(
+      title = title_txt,
+      subtitle = "Paired animal-level median shift (Δ arcsinh) and BH-adjusted significance",
+      x = x_lab_txt,
+      y = NULL
+    ) +
+    theme_bw() +
+    theme(
+      axis.text.y = element_text(size = 8),
+      panel.grid.minor = element_blank()
+    )
+}
+
+print(plot_ds_pair(
+  ds_7_vs_1,
+  "Differential Marker Expression: Cluster 7 vs. Cluster 1",
+  "Mean paired difference (Cluster 7 − Cluster 1, arcsinh)"
+))
+
+print(plot_ds_pair(
+  ds_7_vs_5,
+  "Differential Marker Expression: Cluster 7 vs. Cluster 5",
+  "Mean paired difference (Cluster 7 − Cluster 5, arcsinh)"
+))
+```
+
+### Cluster 7 vs the rest
+
+```{r}
+library(ggplot2)
+
+df_rest <- downsampled_data[!is.na(downsampled_data$fsom_cluster), , drop = FALSE]
+df_rest$group_7_rest <- ifelse(as.character(df_rest$fsom_cluster) == "7", "Cluster_7", "Rest")
+
+ds_7_vs_rest <- do.call(rbind, lapply(all_markers, function(m) {
+  per_animal <- aggregate(
+    df_rest[[m]],
+    by = list(animal_id = df_rest$animal_id, grp = df_rest$group_7_rest),
+    FUN = median,
+    na.rm = TRUE
+  )
+  colnames(per_animal)[3] <- "med_expr"
+
+  w <- reshape(per_animal, idvar = "animal_id", timevar = "grp", direction = "wide")
+  v_rest <- w[["med_expr.Rest"]]
+  v_c7   <- w[["med_expr.Cluster_7"]]
+
+  tt <- t.test(v_c7, v_rest, paired = TRUE)
+  data.frame(
+    marker = m,
+    mean_rest = mean(v_rest, na.rm = TRUE),
+    mean_c7 = mean(v_c7, na.rm = TRUE),
+    mean_delta = mean(v_c7 - v_rest, na.rm = TRUE),
+    p_value = tt$p.value,
+    stringsAsFactors = FALSE
+  )
+}))
+
+ds_7_vs_rest$p_adj <- p.adjust(ds_7_vs_rest$p_value, method = "BH")
+ds_7_vs_rest <- ds_7_vs_rest[order(ds_7_vs_rest$p_adj, -abs(ds_7_vs_rest$mean_delta)), ]
+print(ds_7_vs_rest, row.names = FALSE, digits = 3)
+
+print(plot_ds_pair(
+  ds_7_vs_rest,
+  "Differential Marker Expression: Cluster 7 vs. Rest",
+  "Mean paired difference (Cluster 7 − Rest, arcsinh)"
+))
+```
