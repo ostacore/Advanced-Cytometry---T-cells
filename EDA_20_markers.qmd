@@ -259,11 +259,11 @@ table(downsampled_data$timepoint, downsampled_data$animal_id)
 
 ```{r}
 # Trusted markers (CD8 excluded from analysis: flat after CD4+ pre-gating)
-memory_markers <- c("CD3", "CD4", "CD28", "CD27")
+costimulation_markers <- c("CD28", "CD27")
 func_markers <- c("Ki67", "HLADR", "CD69", "CD154", "CD278",
                   "GranzymeB", "Perforin", "Bcl2",
                   "IFNg", "TNFa", "IL2", "IL4", "IL10", "IL17", "MIP1b")
-all_markers <- c(memory_markers, func_markers)
+all_markers <- c(costimulation_markers, func_markers)
 
 length(all_markers)
 ```
@@ -282,8 +282,8 @@ set.seed(123)
 tsne_result <- Rtsne(
   tsne_input,
   dims = 2,
-  perplexity = 30,
-  pca = FALSE,
+  perplexity = 50,
+  pca = TRUE,
   check_duplicates = FALSE,
   verbose = TRUE,
   num_threads = 0
@@ -338,7 +338,7 @@ p_animal_dens <- ggplot(downsampled_data, aes(x = tSNE_1, y = tSNE_2)) +
     aes(fill = after_stat(nlevel)),
     geom = "polygon",
     contour_var = "ndensity",
-    bins = 12,
+    bins = 10,
     alpha = 0.85
   ) +
   scale_fill_viridis_c(option = "turbo") +
@@ -369,7 +369,7 @@ p_time_dens <- ggplot(downsampled_data, aes(x = tSNE_1, y = tSNE_2)) +
     aes(fill = after_stat(nlevel)),
     geom = "polygon",
     contour_var = "ndensity",
-    bins = 12,
+    bins = 10,
     alpha = 0.85
   ) +
   scale_fill_viridis_c(option = "turbo") +
@@ -415,7 +415,7 @@ plot_tsne_markers <- function(df, markers, title, ncol = 5) {
 }
 
 # Plot thematic marker panels
-plot_tsne_markers(downsampled_data, memory_markers, "Lineage & Costimulation Markers", ncol = 5)
+plot_tsne_markers(downsampled_data, costimulation_markers, "Lineage & Costimulation Markers", ncol = 5)
 plot_tsne_markers(downsampled_data, func_markers, "Activation, Cytokine, Cytotoxicity & Survival Markers", ncol = 5)
 ```
 
@@ -447,7 +447,7 @@ plot_marker_kinetics <- function(df, markers, title, ncol = 5) {
     theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7))
 }
 
-plot_marker_kinetics(downsampled_data, memory_markers, "Lineage & Costimulation Kinetics Across Timepoints")
+plot_marker_kinetics(downsampled_data, costimulation_markers, "Lineage & Costimulation Kinetics Across Timepoints")
 plot_marker_kinetics(downsampled_data, func_markers, "Activation & Functional Kinetics Across Timepoints")
 ```
 
@@ -456,7 +456,7 @@ plot_marker_kinetics(downsampled_data, func_markers, "Activation & Functional Ki
 ```{r}
 set.seed(123)
 # Cluster 2D t-SNE coordinates into spatial neighborhoods
-kmeans_result <- kmeans(downsampled_data[, c("tSNE_1", "tSNE_2")], centers = 6)
+kmeans_result <- kmeans(downsampled_data[, c("tSNE_1", "tSNE_2")], centers = 12)
 downsampled_data$cluster <- as.character(kmeans_result$cluster)
 
 library(ggplot2)
@@ -567,7 +567,7 @@ fsom <- FlowSOM(
   scale = FALSE,
   xdim = 10,
   ydim = 10,
-  nClus = 8,
+  nClus = 12,
   seed = 123
 )
 
@@ -725,6 +725,38 @@ ggplot(fsom_hm_df, aes(x = marker, y = fsom_cluster, fill = med_expr)) +
   )
 ```
 
+### Hierarchical clustering of FlowSOM ?
+
+```{r}
+library(pheatmap)
+
+# Transpose so FlowSOM clusters are columns and markers are rows
+mat_t <- t(mat_fsom)
+
+hc_cols <- hclust(dist(t(mat_t)), method = "complete")
+k_groups <- 10
+grp_vec <- paste0("G", cutree(hc_cols, k = k_groups))
+ann_col <- data.frame(Group = factor(grp_vec), row.names = colnames(mat_t))
+
+pal_heat <- colorRampPalette(c("#FFFFFF", "#FFFF00", "#FF8000", "#FF0000", "#800000"))(100)
+
+pheatmap(
+  mat_t,
+  color = pal_heat,
+  clustering_method = "complete",
+  cluster_rows = FALSE,
+  cluster_cols = TRUE,
+  annotation_col = ann_col,
+  show_rownames = TRUE,
+  show_colnames = TRUE,
+  scale_rows = TRUE,
+  fontsize_row = 8,
+  fontsize_col = 7,
+  border_color = "grey30",
+  main = "Median Marker Expression Across FlowSOM Clusters"
+)
+```
+
 ### Markers against markers by animal
 
 ```{r}
@@ -773,15 +805,178 @@ ggplot(animal_prop_df, aes(x = timepoint, y = fsom_cluster, fill = pct)) +
   )
 ```
 
-# Target cluster analysis
+# Cluster Abundance Trajectories
+
+## Cluster abundance across time points
+
+```{r}
+library(ggplot2)
+
+abund_df <- as.data.frame(prop.table(
+  table(
+    animal_id = downsampled_data$animal_id,
+    timepoint = downsampled_data$timepoint,
+    cluster = downsampled_data$fsom_cluster
+  ),
+  margin = c(1, 2)
+))
+abund_df$pct <- abund_df$Freq * 100
+abund_df$timepoint <- factor(abund_df$timepoint, levels = timepoint_order)
+abund_df$phase <- factor(
+  sub("[0-9]+$", "", as.character(abund_df$timepoint)),
+  levels = c("BPD", "PPD", "PBD"),
+  labels = c("Baseline", "Prime", "Boost")
+)
+
+ggplot(abund_df, aes(x = timepoint, y = pct, group = animal_id, color = phase)) +
+  geom_vline(xintercept = c(1.5, 5.5), linetype = "dashed", color = "grey70") +
+  geom_line(alpha = 0.5, linewidth = 0.6) +
+  geom_point(size = 1.5, alpha = 0.8) +
+  stat_summary(aes(group = 1), fun = median, geom = "line", color = "black", linewidth = 1) +
+  facet_wrap(~ cluster, ncol = 4) +
+  labs(x = NULL, y = "% of CD4+ T cells", color = "Phase") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7))
+```
+
+Rather than shifting marker intensity *inside* a given state, the vaccination response is primarily driven by **redistribution across** $\text{CD4}^+$ T-cell phenotypic states over time. In the 12-cluster FlowSOM map, **Clusters 3 and 7** form the two large background/homeostatic compartments across the cohort, whereas distinct wave-associated states expand at specific windows:
+
+-   **Prime (`PPD08`):** A transient rise in **Cluster 11** (lower on `HLADR`/`IL4`/`IL10`/`TNFa`/`CD28` relative to Clusters 1 and 6, alongside the `Ki67` proliferation signal observed earlier) that largely recedes before the boost phase.
+
+-   **Boost (`PBD14`** $\rightarrow$ `PBD28`): A mid-boost expansion of **Cluster 6** (`HLADR+`/`IL4+`/`CD28+`) around `PBD14`, followed at `PBD28` by a sharp drop in **Cluster 7** and a large increase in **Cluster 1** (`HLADR+`/`IL10+`/`IL4+`/`TNFa+`/`CD28+`).
+
+## Cluster kinetics over timepoints
+
+```{r}
+key_clusters <- c("1", "3", "6", "7", "11")
+key_tps <- c("BPD19", "PPD08", "PPD57", "PBD14", "PBD28")
+
+med_by_tp <- aggregate(
+  pct ~ cluster + timepoint,
+  data = abund_df[abund_df$cluster %in% key_clusters & abund_df$timepoint %in% key_tps, ],
+  FUN = median
+)
+
+summary_wide <- reshape(med_by_tp, idvar = "cluster", timevar = "timepoint", direction = "wide")
+print(summary_wide, row.names = FALSE, digits = 1)
+
+
+tot_5 <- aggregate(
+  pct ~ animal_id + timepoint,
+  data = grp_df[grp_df$grp != "Other (7 clusters)", ],
+  FUN = sum
+)
+tot_5$timepoint <- factor(tot_5$timepoint, levels = timepoint_order)
+
+ggplot(tot_5, aes(x = timepoint, y = pct, group = animal_id)) +
+  geom_line(alpha = 0.45, color = "#2171B5", linewidth = 0.6) +
+  geom_point(alpha = 0.8, color = "#2171B5", size = 1.6) +
+  stat_summary(aes(group = 1), fun = median, geom = "line", color = "black", linewidth = 1) +
+  ylim(0, 100) +
+  labs(
+    title = "Combined Share of CD4+ T Cells in Clusters 1, 3, 6, 7, and 11",
+    x = NULL,
+    y = "Total % of CD4+ T cells"
+  ) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8))
+```
+
+## Paired differential abundance testing
+
+```{r}
+logit_prop <- function(p, eps = 1e-4) {
+  p_clamped <- pmin(pmax(p, eps), 1 - eps)
+  log(p_clamped / (1 - p_clamped))
+}
+
+run_da_contrast <- function(df, tp_target, tp_ref, label) {
+  sub <- df[df$timepoint %in% c(tp_ref, tp_target), , drop = FALSE]
+  clusters <- levels(factor(df$cluster))
+
+  res <- do.call(rbind, lapply(clusters, function(cl) {
+    d_cl <- sub[as.character(sub$cluster) == cl, , drop = FALSE]
+    w <- reshape(
+      d_cl[, c("animal_id", "timepoint", "pct")],
+      idvar = "animal_id",
+      timevar = "timepoint",
+      direction = "wide"
+    )
+
+    p_ref <- w[[paste0("pct.", tp_ref)]] / 100
+    p_tgt <- w[[paste0("pct.", tp_target)]] / 100
+
+    x_tgt <- logit_prop(p_tgt)
+    x_ref <- logit_prop(p_ref)
+
+    p_val <- if (sd(x_tgt - x_ref) == 0) 1 else t.test(x_tgt, x_ref, paired = TRUE)$p.value
+
+    data.frame(
+      contrast = label,
+      cluster = cl,
+      median_ref_pct = median(p_ref * 100),
+      median_tgt_pct = median(p_tgt * 100),
+      mean_delta_pct = mean((p_tgt - p_ref) * 100),
+      p_value = p_val,
+      stringsAsFactors = FALSE
+    )
+  }))
+
+  res$p_adj <- p.adjust(res$p_value, method = "BH")
+  res[order(res$p_adj, -abs(res$mean_delta_pct)), ]
+}
+
+da_ppd08 <- run_da_contrast(abund_df, "PPD08", "BPD19", "PPD08 vs BPD19 (Prime Peak)")
+da_pbd14 <- run_da_contrast(abund_df, "PBD14", "BPD19", "PBD14 vs BPD19 (Mid-Boost)")
+da_pbd28 <- run_da_contrast(abund_df, "PBD28", "BPD19", "PBD28 vs BPD19 (Late-Boost)")
+da_boost_vs_pre <- run_da_contrast(abund_df, "PBD14", "PPD57", "PBD14 vs PPD57 (Boost vs Pre-Boost)")
+
+da_all <- rbind(da_ppd08, da_pbd14, da_pbd28, da_boost_vs_pre)
+print(da_all, row.names = FALSE, digits = 3)
+```
+
+```{r}
+da_all$cluster <- factor(da_all$cluster, levels = as.character(12:1))
+da_all$neg_log10_fdr <- -log10(pmax(da_all$p_adj, 1e-6))
+da_all$sig <- ifelse(da_all$p_adj < 0.05, "FDR < 0.05",
+              ifelse(da_all$p_val < 0.05, "Raw p < 0.05", "NS"))
+
+ggplot(da_all, aes(x = contrast, y = cluster)) +
+  geom_point(aes(size = abs(mean_delta_pct), fill = mean_delta_pct, shape = sig),
+             color = "black", stroke = 0.5) +
+  scale_fill_gradient2(
+    low = "#2166AC", mid = "#F7F7F7", high = "#B2182B",
+    midpoint = 0, name = "Mean Δ\n(pct pts)"
+  ) +
+  scale_shape_manual(
+    values = c("FDR < 0.05" = 21, "Raw p < 0.05" = 24, "NS" = 22),
+    name = "Paired test\n(n = 5)"
+  ) +
+  scale_size_continuous(range = c(2, 8), name = "|Δ pct pts|") +
+  labs(
+    title = "Paired Differential Abundance Across Prime and Boost Contrasts",
+    subtitle = "Paired t-test on logit-transformed proportions across 5 macaques",
+    x = NULL,
+    y = "FlowSOM Cluster"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 25, hjust = 1, size = 8),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## Poly functionality and co-expression
+
+# Target cluster analysis (PBD28)
 
 ```{r}
 # Cluster of interest and reference clusters (set after inspecting the FlowSOM results)
 # Note: object names c7_* / is_c7 below refer to the target cluster
-target_cluster <- "7"
-ref_a <- "2"
-ref_b <- "1"
-ref_c <- "5"
+target_cluster <- "1"
+ref_a <- "3"
+ref_b <- "7"
+ref_c <- "11"
 
 lab_tgt <- paste0("Cluster ", target_cluster)
 lab_ref <- paste0("Cluster ", ref_a)
